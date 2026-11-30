@@ -1,249 +1,291 @@
+// ClevelUp Backend - Render
 const express = require("express");
 const cors = require("cors");
-require("dotenv").config();
 const admin = require("firebase-admin");
+const axios = require("axios");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// ===== FIREBASE ADMIN =====
-let serviceAccount;
+// ===== Firebase Admin - from Render Env =====
+let serviceAccount = null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-  serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-} else {
-  try { serviceAccount = require("./serviceAccountKey.json"); } catch(e){ console.log("No serviceAccountKey.json, using env"); }
+  try { serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT); }
+  catch(e){ console.error("❌ FIREBASE_SERVICE_ACCOUNT parse error", e.message); }
 }
 
-if (!admin.apps.length) {
+if (serviceAccount) {
   admin.initializeApp({
     credential: admin.credential.cert(serviceAccount),
     databaseURL: process.env.FIREBASE_DATABASE_URL || "https://clevelup-d1778-default-rtdb.firebaseio.com"
   });
+  console.log("✅ Firebase Admin initialized");
+} else {
+  console.log("⚠️ No service account - running without Firebase");
 }
-const auth = admin.auth();
 const db = admin.database();
-const ROOT = "clevelup";
 
-// ===== MIDDLEWARE: VERIFY TOKEN + BLOCK BANNED =====
-async function verifyToken(req, res, next){
+// ===== Auth Middleware =====
+async function authMiddleware(req,res,next){
+  const header = req.headers.authorization || "";
+  const token = header.replace("Bearer ","");
+  if(!token) return res.status(401).json({success:false,message:"No token"});
   try{
-    const h = req.headers.authorization || "";
-    if(!h.startsWith("Bearer ")) return res.status(401).json({success:false, message:"No token"});
-    const decoded = await auth.verifyIdToken(h.split(" ")[1]);
-    req.user = decoded;
-
-    // ✅ BLOCK BANNED USERS FROM EVERYTHING (bills, withdraw, payment, wallet)
-    const banSnap = await db.ref(`${ROOT}/banned/${decoded.uid}`).once("value");
+    const decoded = await admin.auth().verifyIdToken(token);
+    req.uid = decoded.uid;
+    req.email = decoded.email || "";
+    // Banned check
+    const banSnap = await db.ref(`clevelup/banned/${req.uid}`).once("value");
     if(banSnap.exists()){
-      return res.status(403).json({success:false, message:"Your account is banned. Reason: " + (banSnap.val().reason || "Contact support")});
+      return res.status(403).json({success:false,message:"Your account is banned: "+(banSnap.val().reason||"")});
     }
     next();
-  }catch(e){ return res.status(401).json({success:false, message:"Invalid token"}); }
+  }catch(e){ return res.status(401).json({success:false,message:"Invalid token"}); }
 }
 
-async function verifyAdmin(req, res, next){
-  try{
-    const h = req.headers.authorization || "";
-    if(!h.startsWith("Bearer ")) return res.status(401).json({success:false, message:"No token"});
-    const decoded = await auth.verifyIdToken(h.split(" ")[1]);
-    if(decoded.admin !== true) return res.status(403).json({success:false, message:"Not admin"});
-    req.user = decoded;
-    next();
-  }catch(e){ return res.status(401).json({success:false, message:"Invalid token"}); }
+async function adminMiddleware(req,res,next){
+  const snap = await db.ref(`clevelup/admins/${req.uid}`).once("value");
+  // Also check custom claim
+  const user = await admin.auth().getUser(req.uid).catch(()=>null);
+  const isAdminClaim = user && user.customClaims && user.customClaims.admin === true;
+  if(snap.exists() || isAdminClaim) return next();
+  return res.status(403).json({success:false,message:"Not admin"});
 }
 
-// ===== HEALTH =====
-app.get("/", (req,res)=> res.json({success:true, message:"✅ ClevelUp Backend Running"}));
-app.get("/health", (req,res)=> res.json({success:true, status:"ok"}));
+// Helpers
+async function getWallet(uid){
+  const snap = await db.ref(`clevelup/wallets/${uid}`).once("value");
+  let w = snap.val();
+  if(!w){ w = {balance:0, history:[]}; await db.ref(`clevelup/wallets/${uid}`).set(w); }
+  return w;
+}
+async function addHistory(uid, entry){
+  const ref = db.ref(`clevelup/wallets/${uid}/history`);
+  const snap = await ref.once("value");
+  let h = snap.val() || [];
+  if(!Array.isArray(h)) h = Object.values(h);
+  h.unshift({...entry, at: Date.now()});
+  await ref.set(h.slice(0,50));
+}
+async function notifyUser(toUid, title, body, extra={}){
+  await db.ref(`clevelup/notifications/${toUid}`).push({title, body, ...extra, read:false, at: Date.now()});
+}
 
-// ===== MAKE ADMIN - OPEN ONCE, THEN SECURE IT =====
-// Open this in browser once: https://clevelup-backend.onrender.com/make-admin
-app.get("/make-admin", async (req,res)=>{
+// ===== Root - to test Render =====
+app.get("/", (req,res)=> res.json({success:true, message:"ClevelUp Backend is live ✅"}));
+
+// ===== Wallet =====
+app.get("/api/wallet/me", authMiddleware, async (req,res)=>{
   try{
-    const email = "lordyskydove@gmail.com";
-    const user = await auth.getUserByEmail(email);
-    await auth.setCustomUserClaims(user.uid, {admin:true});
-    await db.ref(`${ROOT}/users/${user.uid}`).update({isAdmin:true, role:"admin"});
-    res.json({success:true, message:"Admin claim set for " + email + ". Now LOGOUT and LOGIN again in app."});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
+    const w = await getWallet(req.uid);
+    let history = w.history || [];
+    if(!Array.isArray(history)) history = Object.values(history);
+    res.json({success:true, balance: w.balance||0, history});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
 
-// ===== AUTH / USER =====
-app.get("/api/admin/me", verifyToken, async (req,res)=>{
-  res.json({success:true, isAdmin: req.user.admin === true, uid: req.user.uid, email: req.user.email});
-});
-
-app.get("/api/wallet/me", verifyToken, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/wallets/${req.user.uid}`).once("value");
-  res.json({success:true, wallet: snap.val() || {balance:0}});
-});
-
-app.get("/api/orders/me", verifyToken, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/orders/${req.user.uid}`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, orders: Object.keys(val).map(k=>({id:k, ...val[k]}))});
-});
-
-app.get("/api/notifications", verifyToken, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/notifications/${req.user.uid}`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, notifications: Object.keys(val).map(k=>({id:k, ...val[k]}))});
-});
-
-// ===== BILLS - Banned users blocked by verifyToken =====
-app.post("/api/bills/buy", verifyToken, async (req,res)=>{
+app.post("/api/wallet/send", authMiddleware, async (req,res)=>{
   try{
-    const {type, network, phone, amount, plan} = req.body;
-    if(!type || !phone || !amount) return res.status(400).json({success:false, message:"Missing fields"});
-    const wSnap = await db.ref(`${ROOT}/wallets/${req.user.uid}`).once("value");
-    const balance = wSnap.val()?.balance || 0;
-    if(balance < amount) return res.status(400).json({success:false, message:"Insufficient balance"});
-    const newBal = balance - amount;
-    await db.ref(`${ROOT}/wallets/${req.user.uid}`).update({balance:newBal, updatedAt: Date.now()});
-    const ref = db.ref(`${ROOT}/bills`).push();
-    await ref.set({userId:req.user.uid, type, network:network||"", phone, amount, plan:plan||"", status:"success", createdAt:Date.now()});
-    await db.ref(`${ROOT}/orders/${req.user.uid}`).push().set({type:"bill", billType:type, phone, amount, status:"success", createdAt:Date.now()});
-    res.json({success:true, message:"Bill purchase successful", newBalance:newBal});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
-});
-
-// ===== WITHDRAW - Banned blocked =====
-app.post("/api/withdraw", verifyToken, async (req,res)=>{
-  try{
-    const {amount, bank, accountNumber, accountName} = req.body;
-    if(!amount || !bank || !accountNumber) return res.status(400).json({success:false, message:"Missing fields"});
-    const wSnap = await db.ref(`${ROOT}/wallets/${req.user.uid}`).once("value");
-    const balance = wSnap.val()?.balance || 0;
-    if(balance < amount) return res.status(400).json({success:false, message:"Insufficient balance"});
-    await db.ref(`${ROOT}/wallets/${req.user.uid}`).update({balance: balance - amount, updatedAt:Date.now()});
-    const ref = db.ref(`${ROOT}/withdrawals`).push();
-    await ref.set({userId:req.user.uid, amount, bank, accountNumber, accountName:accountName||"", status:"pending", createdAt:Date.now()});
-    res.json({success:true, message:"Withdrawal request sent, pending approval"});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
-});
-
-// ===== WALLET FUND / PAYMENT - Banned blocked =====
-app.post("/api/payments/fund", verifyToken, async (req,res)=>{
-  try{
-    const {amount, reference} = req.body;
-    if(!amount) return res.status(400).json({success:false, message:"Amount required"});
-    const wSnap = await db.ref(`${ROOT}/wallets/${req.user.uid}`).once("value");
-    const balance = wSnap.val()?.balance || 0;
-    await db.ref(`${ROOT}/wallets/${req.user.uid}`).update({balance: balance + Number(amount), updatedAt:Date.now()});
-    await db.ref(`${ROOT}/payments`).push().set({userId:req.user.uid, amount, reference:reference||"", type:"fund", status:"success", createdAt:Date.now()});
-    res.json({success:true, message:"Wallet funded", newBalance: balance + Number(amount)});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
-});
-
-app.post("/api/transfers/send", verifyToken, async (req,res)=>{
-  try{
-    const {toUid, toEmail, amount} = req.body;
-    if(!amount || (!toUid && !toEmail)) return res.status(400).json({success:false, message:"Missing fields"});
-    let targetUid = toUid;
-    if(!targetUid && toEmail){
-      const u = await auth.getUserByEmail(toEmail);
-      targetUid = u.uid;
+    const {to, amount} = req.body;
+    const amt = parseInt(amount);
+    if(!to || !amt || amt<10) return res.json({success:false,message:"Min ₦10"});
+    // Find receiver by UID or phone
+    let toUid = to;
+    if(!toUid.includes(":")){
+      const usersSnap = await db.ref("clevelup/users").once("value");
+      const users = usersSnap.val()||{};
+      const found = Object.values(users).find(u=>u.phone===to || u.uid===to);
+      if(found) toUid = found.uid;
     }
-    if(targetUid === req.user.uid) return res.status(400).json({success:false, message:"Cannot transfer to yourself"});
-    const wSnap = await db.ref(`${ROOT}/wallets/${req.user.uid}`).once("value");
-    const balance = wSnap.val()?.balance || 0;
-    if(balance < amount) return res.status(400).json({success:false, message:"Insufficient balance"});
-    const tSnap = await db.ref(`${ROOT}/wallets/${targetUid}`).once("value");
-    const tBal = tSnap.val()?.balance || 0;
-    await db.ref(`${ROOT}/wallets/${req.user.uid}`).update({balance: balance - amount});
-    await db.ref(`${ROOT}/wallets/${targetUid}`).update({balance: tBal + Number(amount)});
-    await db.ref(`${ROOT}/transfers`).push().set({from:req.user.uid, to:targetUid, amount, status:"success", createdAt:Date.now()});
-    res.json({success:true, message:"Transfer successful"});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
+    if(toUid===req.uid) return res.json({success:false,message:"Cannot send to yourself"});
+    const senderW = await getWallet(req.uid);
+    if((senderW.balance||0) < amt) return res.json({success:false,message:"Insufficient balance"});
+    await db.ref(`clevelup/wallets/${req.uid}/balance`).set((senderW.balance||0)-amt);
+    const recvW = await getWallet(toUid);
+    await db.ref(`clevelup/wallets/${toUid}/balance`).set((recvW.balance||0)+amt);
+    await addHistory(req.uid,{title:`Sent to ${to}`, amount:-amt, type:"send"});
+    await addHistory(toUid,{title:`Received from ${req.email}`, amount:amt, type:"receive"});
+    await notifyUser(toUid,"💰 Money Received",`You received ₦${amt.toLocaleString()}`);
+    res.json({success:true,message:`Sent ₦${amt.toLocaleString()} successfully`});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
 
-// ===== ADMIN: STATS =====
-app.get("/api/admin/stats", verifyAdmin, async (req,res)=>{
+// ===== Paystack Verify =====
+app.post("/api/paystack/verify", authMiddleware, async (req,res)=>{
   try{
-    const [users, orders, bills, withdrawals, payments] = await Promise.all([
-      db.ref(`${ROOT}/users`).once("value"),
-      db.ref(`${ROOT}/orders`).once("value"),
-      db.ref(`${ROOT}/bills`).once("value"),
-      db.ref(`${ROOT}/withdrawals`).once("value"),
-      db.ref(`${ROOT}/payments`).once("value"),
-    ]);
-    res.json({success:true, stats:{
-      totalUsers: users.numChildren(),
-      totalOrders: orders.numChildren(),
-      totalBills: bills.numChildren(),
-      totalWithdrawals: withdrawals.numChildren(),
-      totalPayments: payments.numChildren()
-    }});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
+    const {reference} = req.body;
+    if(!reference) return res.json({success:false,message:"No reference"});
+    const secret = process.env.PAYSTACK_SECRET;
+    if(!secret) return res.json({success:false,message:"Paystack secret not set on server"});
+    const verify = await axios.get(`https://api.paystack.co/transaction/verify/${reference}`,{headers:{Authorization:`Bearer ${secret}`}});
+    const data = verify.data.data;
+    if(data.status !== "success") return res.json({success:false,message:"Payment not successful"});
+    const amount = data.amount/100;
+    // Prevent double credit
+    const usedSnap = await db.ref(`clevelup/usedRefs/${reference}`).once("value");
+    if(usedSnap.exists()) return res.json({success:true,message:"Already credited"});
+    await db.ref(`clevelup/usedRefs/${reference}`).set({uid:req.uid, at:Date.now()});
+    const w = await getWallet(req.uid);
+    await db.ref(`clevelup/wallets/${req.uid}/balance`).set((w.balance||0)+amount);
+    await addHistory(req.uid,{title:"Wallet Topup - Paystack", amount, type:"topup", reference});
+    await db.ref("clevelup/topups").push({uid:req.uid, email:req.email, amount, reference, at:Date.now()});
+    res.json({success:true,message:`₦${amount.toLocaleString()} added`});
+  }catch(e){ console.error(e.response?.data||e.message); res.status(500).json({success:false,message:"Verify failed"}); }
 });
 
-app.get("/api/admin/users", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/users`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, users: Object.keys(val).map(k=>({id:k, ...val[k]}))});
+// ===== Orders =====
+app.get("/api/orders/me", authMiddleware, async (req,res)=>{
+  const snap = await db.ref("clevelup/orders").once("value");
+  const all = snap.val()||{};
+  const mine = Object.entries(all).map(([id,v])=>({id,...v})).filter(o=>o.byUid===req.uid);
+  res.json({success:true, orders:mine});
 });
-
-app.get("/api/admin/bills", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/bills`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, bills: Object.keys(val).map(k=>({id:k, ...val[k]}))});
-});
-
-app.get("/api/admin/withdrawals", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/withdrawals`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, withdrawals: Object.keys(val).map(k=>({id:k, ...val[k]}))});
-});
-
-app.get("/api/admin/payments", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/payments`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, payments: Object.keys(val).map(k=>({id:k, ...val[k]}))});
-});
-
-// ===== ADMIN: BAN / UNBAN =====
-app.post("/api/admin/ban", verifyAdmin, async (req,res)=>{
+app.post("/api/orders", authMiddleware, async (req,res)=>{
   try{
-    const {uid, reason} = req.body;
-    if(!uid) return res.status(400).json({success:false, message:"uid required"});
-    await db.ref(`${ROOT}/banned/${uid}`).set({banned:true, reason:reason||"Violated terms", at:Date.now(), by:req.user.uid});
-    await auth.updateUser(uid, {disabled:true});
-    res.json({success:true, message:"User banned"});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
+    const {items, total} = req.body;
+    const tot = parseInt(total);
+    if(!tot) return res.json({success:false,message:"Invalid total"});
+    const w = await getWallet(req.uid);
+    if((w.balance||0) < tot) return res.json({success:false,message:"Insufficient balance"});
+    await db.ref(`clevelup/wallets/${req.uid}/balance`).set((w.balance||0)-tot);
+    await addHistory(req.uid,{title:"Order Payment", amount:-tot, type:"order"});
+    const ref = await db.ref("clevelup/orders").push({byUid:req.uid, byEmail:req.email, items, total:tot, status:"PENDING", createdAt:Date.now()});
+    res.json({success:true, message:"Order created", id:ref.key});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
 
-app.post("/api/admin/unban", verifyAdmin, async (req,res)=>{
+// ===== Bills =====
+app.post("/api/bills/request", authMiddleware, async (req,res)=>{
   try{
-    const {uid} = req.body;
-    if(!uid) return res.status(400).json({success:false, message:"uid required"});
-    await db.ref(`${ROOT}/banned/${uid}`).remove();
-    await auth.updateUser(uid, {disabled:false});
-    res.json({success:true, message:"User unbanned"});
-  }catch(e){ res.status(500).json({success:false, message:e.message}); }
+    const {target, amount, type} = req.body;
+    const amt = parseInt(amount);
+    if(!target || !amt) return res.json({success:false,message:"Fill details"});
+    const w = await getWallet(req.uid);
+    if((w.balance||0) < amt) return res.json({success:false,message:"Insufficient balance"});
+    await db.ref(`clevelup/wallets/${req.uid}/balance`).set((w.balance||0)-amt);
+    await addHistory(req.uid,{title:`Bill - ${target}`, amount:-amt, type:"bill"});
+    await db.ref("clevelup/bills").push({byUid:req.uid, byEmail:req.email, target, amount:amt, type:type||"BILL", status:"PENDING", createdAt:Date.now()});
+    res.json({success:true,message:"Bill request sent - admin will process"});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
 
-app.get("/api/admin/banned", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/banned`).once("value");
-  const val = snap.val() || {};
-  res.json({success:true, banned: Object.keys(val).map(k=>({uid:k, ...val[k]}))});
+// ===== Withdraw =====
+app.post("/api/withdraw/request", authMiddleware, async (req,res)=>{
+  try{
+    const {name,bank,accountNumber,amount} = req.body;
+    const amt = parseInt(amount);
+    const fee = 50;
+    if(!name||!bank||!accountNumber||!amt) return res.json({success:false,message:"Fill all"});
+    if(amt<500) return res.json({success:false,message:"Min withdraw ₦500"});
+    const w = await getWallet(req.uid);
+    if((w.balance||0) < amt+fee) return res.json({success:false,message:`Need ₦${(amt+fee).toLocaleString()} including ₦50 fee`});
+    await db.ref(`clevelup/wallets/${req.uid}/balance`).set((w.balance||0)-amt-fee);
+    await addHistory(req.uid,{title:`Withdraw - ${bank} ${accountNumber}`, amount:-(amt+fee), type:"withdraw"});
+    await db.ref("clevelup/withdrawals").push({uid:req.uid, email:req.email, name, bank, accountNumber, amount:amt, fee, status:"PENDING", createdAt:Date.now()});
+    res.json({success:true,message:"Withdraw request sent - admin approves in 24h"});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
 
-// ===== ADMIN: APPROVE WITHDRAWAL =====
-app.post("/api/admin/withdrawals/:id/approve", verifyAdmin, async (req,res)=>{
-  await db.ref(`${ROOT}/withdrawals/${req.params.id}`).update({status:"approved", approvedAt:Date.now()});
-  res.json({success:true, message:"Withdrawal approved"});
+// ===== Notify =====
+app.post("/api/notify", authMiddleware, async (req,res)=>{
+  try{
+    const {toUid, title, body, type, chatId} = req.body;
+    if(!toUid) return res.json({success:false,message:"No recipient"});
+    await notifyUser(toUid, title||"ClevelUp", body||"", {type:type||"general", chatId:chatId||""});
+    res.json({success:true});
+  }catch(e){ res.status(500).json({success:false,message:e.message}); }
 });
-app.post("/api/admin/withdrawals/:id/reject", verifyAdmin, async (req,res)=>{
-  const snap = await db.ref(`${ROOT}/withdrawals/${req.params.id}`).once("value");
+app.get("/api/notifications", authMiddleware, async (req,res)=>{
+  const snap = await db.ref(`clevelup/notifications/${req.uid}`).once("value");
+  const data = snap.val()||{};
+  const arr = Object.entries(data).map(([id,v])=>({id,...v})).sort((a,b)=>(b.at||0)-(a.at||0));
+  res.json({success:true, notifications:arr});
+});
+
+// ===== ADMIN =====
+app.get("/api/admin/me", authMiddleware, async (req,res)=>{
+  const snap = await db.ref(`clevelup/admins/${req.uid}`).once("value");
+  const user = await admin.auth().getUser(req.uid).catch(()=>null);
+  const isAdmin = snap.exists() || (user?.customClaims?.admin===true);
+  res.json({success:true, isAdmin});
+});
+app.get("/api/admin/stats", authMiddleware, adminMiddleware, async (req,res)=>{
+  const [usersSnap, ordersSnap, billsSnap, topupsSnap] = await Promise.all([
+    db.ref("clevelup/users").once("value"),
+    db.ref("clevelup/orders").once("value"),
+    db.ref("clevelup/bills").once("value"),
+    db.ref("clevelup/topups").once("value"),
+  ]);
+  const users = usersSnap.val()||{};
+  const orders = ordersSnap.val()||{};
+  const bills = billsSnap.val()||{};
+  const topups = topupsSnap.val()||{};
+  const totalOrdersAmount = Object.values(orders).reduce((s,o)=>s+(o.total||0),0);
+  const totalBillsAmount = Object.values(bills).reduce((s,b)=>s+(b.amount||0),0);
+  const totalTopups = Object.values(topups).reduce((s,t)=>s+(t.amount||0),0);
+  res.json({success:true, stats:{totalUsers:Object.keys(users).length, totalOrders:Object.keys(orders).length, totalOrdersAmount, totalBills:Object.keys(bills).length, totalBillsAmount, totalTopupsCount:Object.keys(topups).length, totalTopups}});
+});
+app.get("/api/admin/users", authMiddleware, adminMiddleware, async (req,res)=>{
+  const [usersSnap, walletsSnap, bannedSnap] = await Promise.all([
+    db.ref("clevelup/users").once("value"),
+    db.ref("clevelup/wallets").once("value"),
+    db.ref("clevelup/banned").once("value"),
+  ]);
+  const users = usersSnap.val()||{};
+  const wallets = walletsSnap.val()||{};
+  const banned = bannedSnap.val()||{};
+  const list = Object.values(users).map(u=>({uid:u.uid, name:u.name||"", email:u.email||"", phone:u.phone||"", balance:wallets[u.uid]?.balance||0, banned:!!banned[u.uid]}));
+  res.json({success:true, users:list});
+});
+app.post("/api/admin/users/:uid/ban", authMiddleware, adminMiddleware, async (req,res)=>{
+  await db.ref(`clevelup/banned/${req.params.uid}`).set({reason:req.body.reason||"Banned by admin", at:Date.now(), by:req.uid});
+  res.json({success:true, message:"User banned"});
+});
+app.post("/api/admin/users/:uid/unban", authMiddleware, adminMiddleware, async (req,res)=>{
+  await db.ref(`clevelup/banned/${req.params.uid}`).remove();
+  res.json({success:true, message:"User unbanned"});
+});
+app.get("/api/admin/orders", authMiddleware, adminMiddleware, async (req,res)=>{
+  const snap = await db.ref("clevelup/orders").once("value");
+  const all = snap.val()||{};
+  res.json({success:true, orders:Object.entries(all).map(([id,v])=>({id,...v})).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))});
+});
+app.post("/api/admin/orders/:id/status", authMiddleware, adminMiddleware, async (req,res)=>{
+  await db.ref(`clevelup/orders/${req.params.id}/status`).set(req.body.status);
+  res.json({success:true, message:"Updated"});
+});
+app.get("/api/admin/withdrawals", authMiddleware, adminMiddleware, async (req,res)=>{
+  const snap = await db.ref("clevelup/withdrawals").once("value");
+  const all = snap.val()||{};
+  res.json({success:true, withdrawals:Object.entries(all).map(([id,v])=>({id,...v})).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))});
+});
+app.post("/api/admin/withdrawals/:id/approve", authMiddleware, adminMiddleware, async (req,res)=>{
+  await db.ref(`clevelup/withdrawals/${req.params.id}/status`).set("PAID");
+  res.json({success:true, message:"Approved"});
+});
+app.post("/api/admin/withdrawals/:id/reject", authMiddleware, adminMiddleware, async (req,res)=>{
+  const snap = await db.ref(`clevelup/withdrawals/${req.params.id}`).once("value");
   const w = snap.val();
-  if(w && w.userId && w.amount){
-    const ws = await db.ref(`${ROOT}/wallets/${w.userId}`).once("value");
-    const bal = ws.val()?.balance || 0;
-    await db.ref(`${ROOT}/wallets/${w.userId}`).update({balance: bal + Number(w.amount)});
+  if(w && w.status==="PENDING"){
+    const wallet = await getWallet(w.uid);
+    await db.ref(`clevelup/wallets/${w.uid}/balance`).set((wallet.balance||0)+w.amount+w.fee);
+    await addHistory(w.uid,{title:"Withdraw Refund", amount:w.amount+w.fee, type:"refund"});
   }
-  await db.ref(`${ROOT}/withdrawals/${req.params.id}`).update({status:"rejected"});
-  res.json({success:true, message:"Withdrawal rejected, money refunded"});
+  await db.ref(`clevelup/withdrawals/${req.params.id}/status`).set("REJECTED");
+  res.json({success:true, message:"Rejected + Refunded"});
+});
+app.get("/api/admin/bills", authMiddleware, adminMiddleware, async (req,res)=>{
+  const snap = await db.ref("clevelup/bills").once("value");
+  const all = snap.val()||{};
+  res.json({success:true, bills:Object.entries(all).map(([id,v])=>({id,...v}))});
+});
+app.get("/api/admin/notifications", authMiddleware, adminMiddleware, async (req,res)=>{
+  const snap = await db.ref("clevelup/notifications").once("value");
+  const all = snap.val()||{};
+  let list=[];
+  Object.entries(all).forEach(([uid, notifs])=>{ Object.entries(notifs||{}).forEach(([id,n])=> list.push({id, toUid:uid, ...n})); });
+  res.json({success:true, notifications:list.slice(0,100)});
 });
 
 const PORT = process.env.PORT || 10000;
