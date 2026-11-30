@@ -1,8 +1,15 @@
 {
   "name": "clevelup-backend",
   "version": "1.0.0",
-  "type": "commonjs",
+  "description": "ClevelUp Backend - Wallet, Orders, Paystack, Admin",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "dependencies": { "express": "^4.19.2", "cors": "^2.8.5", "dotenv": "^16.4.5", "axios": "^1.7.2", "firebase-admin": "^12.3.0" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.0",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "firebase-admin": "^12.3.0"
+  }
 }
