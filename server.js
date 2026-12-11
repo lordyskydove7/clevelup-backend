@@ -16,7 +16,7 @@ app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
 const ALLOWED_ORIGINS = [
-  "https://https://lordyskydove7.github.io/clevelup-app/
+  "https://lordyskydove7.github.io/clevelup-app/
   "http://localhost:3000",
   "http://localhost:5500"
 ];
